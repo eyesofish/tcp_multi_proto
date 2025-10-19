@@ -1,0 +1,9 @@
+syntax ="proto3";
+package chat ;
+message Message {
+  
+  string sender  = 1;
+  string text = 2;
+  int64 timestamp = 3;
+  string type = 4;
+}
