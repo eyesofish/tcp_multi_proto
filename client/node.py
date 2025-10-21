@@ -11,7 +11,7 @@ PARENT_DIR = os.path.abspath(os.path.join(CURRENT_DIR, os.pardir))
 if PARENT_DIR not in sys.path:
     sys.path.insert(0, PARENT_DIR)
 
-from proto import message_pb2
+from proto import message_pb2  # noqa: E402
 
 # Resolve config.json so each client can look up its node metadata.
 CONFIG_PATH = os.path.join(PARENT_DIR, "config.json")
@@ -145,7 +145,9 @@ def recv_message(sock, node_id, clock):
                 print(f"Received PROT message: {msg}")
                 if pb.type == "chat":
                     try:
-                        send_ack(sock, node_id, pb.msg_id, clock)  # ACK immediately so the server can tally delivery.
+                        send_ack(
+                            sock, node_id, pb.msg_id, clock
+                        )  # ACK immediately so the server can tally delivery.
                     except Exception as ack_err:
                         print(f"Error sending ACK for {pb.msg_id}: {ack_err}")
             else:
@@ -177,7 +179,9 @@ def main():
     server_host = server_cfg.get("host", DEFAULT_SERVER_HOST)
     server_port = int(server_cfg.get("port", port))
     nodes = config.get("nodes", [])
-    node_info = next((node for node in nodes if int(node.get("port", -1)) == port), None)
+    node_info = next(
+        (node for node in nodes if int(node.get("port", -1)) == port), None
+    )
     if not node_info:
         print(f"No node configuration found for port {port}.")
         return
@@ -194,7 +198,9 @@ def main():
         print(f"Failed to connect to server: {exc}")
         return
 
-    print(f"Connected to server {server_host}:{server_port} as {node_id} using protocol {proto}")
+    print(
+        f"Connected to server {server_host}:{server_port} as {node_id} using protocol {proto}"
+    )
 
     # Immediately announce ourselves so the server can build its routing table.
     if proto == "json":
@@ -218,8 +224,12 @@ def main():
         encoded_register = pb_register.SerializeToString()
         sock.sendall(b"PROT" + encoded_register)
 
-    threading.Thread(target=recv_message, args=(sock, node_id, clock), daemon=True).start()
-    threading.Thread(target=heartbeat_sender, args=(sock, node_id, clock), daemon=True).start()
+    threading.Thread(
+        target=recv_message, args=(sock, node_id, clock), daemon=True
+    ).start()
+    threading.Thread(
+        target=heartbeat_sender, args=(sock, node_id, clock), daemon=True
+    ).start()
 
     try:
         while True:
