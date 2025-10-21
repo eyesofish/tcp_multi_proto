@@ -1,9 +1,11 @@
-syntax ="proto3";
-package chat ;
+syntax = "proto3";
+package chat;
+
 message Message {
-  
-  string sender  = 1;
-  string text = 2;
-  int64 timestamp = 3;
-  string type = 4;
+  string type = 1;        // "chat", "ack", "register"...
+  string sender = 2;
+  string text = 3;
+  int64 timestamp = 4;
+  string msg_id = 5;
+  int64 clock = 6;        // logical clock
 }

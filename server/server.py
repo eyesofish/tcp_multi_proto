@@ -6,6 +6,7 @@ import struct
 import sys
 import time
 import threading
+from itertools import count  # Generate monotonically increasing protobuf msg_ids on the server.
 # Ensure the sibling `proto` directory is importable when running this script directly.
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PARENT_DIR = os.path.abspath(os.path.join(CURRENT_DIR, os.pardir))
@@ -35,42 +36,127 @@ def load_server_config():
 
 # Cache the resolved host/port so socket setup can rely on the config-driven endpoint.
 HOST, PORT = load_server_config()
+ACK_TIMEOUT_SECONDS = 5  # Abort pending ACK waits after this many seconds and log outstanding recipients.
+
+def make_payload(sender, text, timestamp=None, clock=None, msg_id="", msg_type="chat"):
+    """Build a normalized payload dict so JSON and PROT share the same fields."""
+    timestamp = int(timestamp if timestamp is not None else time.time())
+    if clock is None:
+        clock = timestamp
+    payload = {
+        "type": msg_type,
+        "sender": sender,
+        "text": text,
+        "timestamp": timestamp,
+        "clock": int(clock),
+        "msg_id": str(msg_id),
+    }
+    return payload
+
+def encode_payload(payload, proto_name):
+    """Serialize a payload for the given protocol and return (header, encoded_body)."""
+    if proto_name == "json":
+        return b"JSON", json.dumps(payload).encode("utf-8")
+    if proto_name == "protobuf":
+        msg = message_pb2.Message()
+        msg.type = payload.get("type", "")
+        msg.sender = payload.get("sender", "")
+        msg.text = payload.get("text", "")
+        msg.timestamp = int(payload.get("timestamp", time.time()))
+        msg.msg_id = payload.get("msg_id", "")
+        msg.clock = int(payload.get("clock", 0))
+        return b"PROT", msg.SerializeToString()
+    raise ValueError(f"Unsupported protocol {proto_name!r}")
 
 # Remove bookkeeping for a disconnected client so routing stays clean.
-def cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket):
+def cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table):
     try:
         clients.remove(sock)
     except ValueError:
         pass
     last_seen.pop(sock, None)
+    protocol_by_socket.pop(sock, None)
     node_id = node_by_socket.pop(sock, None)
     if node_id:
         routing_table.pop(node_id, None)
         print(f"Removed routing entry for node {node_id}")
+        # Drop pending ack expectations tied to this node so waiting deliveries can complete gracefully.
+        for msg_id, ack_entry in list(ack_table.items()):
+            if node_id in ack_entry["expected"]:
+                ack_entry["expected"].discard(node_id)
+                ack_entry["received"].discard(node_id)
+                remaining = ack_entry["expected"] - ack_entry["received"]
+                if not remaining:
+                    print(f"{msg_id} delivered to all (recipient disconnected)")
+                    ack_table.pop(msg_id, None)
+                else:
+                    ack_entry["created"] = time.time()
+                    waiting_on = ", ".join(sorted(remaining))
+                    print(f"{msg_id} awaiting ACKs from {waiting_on} (recipient disconnected)")
     try:
         sock.close()
     except OSError:
         pass
 
 # Background watcher that drops stale clients from both the connection list and routing table.
-def monitor_heartbeats(clients, last_seen, routing_table, node_by_socket, timeout=10):
+def monitor_heartbeats(
+    clients,
+    last_seen,
+    routing_table,
+    node_by_socket,
+    protocol_by_socket,
+    ack_table,
+    timeout=10,
+    ack_timeout=ACK_TIMEOUT_SECONDS,
+):
     while True:
         now = time.time()
         for conn, last_time in list(last_seen.items()):
             if now - last_time > timeout:
                 print(f"Client {conn.getpeername()} timed out due to inactivity.")
-                cleanup_connection(conn, clients, last_seen, routing_table, node_by_socket)
+                cleanup_connection(conn, clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table)
+        for msg_id, ack_entry in list(ack_table.items()):
+            created = ack_entry.get("created")
+            if created is None:
+                continue
+            if now - created > ack_timeout:
+                pending = ack_entry["expected"] - ack_entry["received"]
+                if pending:
+                    pending_nodes = ", ".join(sorted(pending))
+                    print(f"{msg_id} timed out waiting for ACKs from {pending_nodes}")
+                else:
+                    print(f"{msg_id} delivered to all (timeout check)")
+                ack_table.pop(msg_id, None)
         time.sleep(5)
 
 # Broadcast chat payloads, pruning routing metadata if a send operation fails.
-def broadcast(sender_sock ,msg_data ,clients, last_seen, routing_table, node_by_socket):
+def broadcast_payload(
+    sender_sock,
+    payload,
+    clients,
+    last_seen,
+    routing_table,
+    node_by_socket,
+    protocol_by_socket,
+    ack_table,
+):
     for sock in clients[:]:
-        if sock != sender_sock:
-            try:
-                sock.sendall(msg_data)
-            except Exception as e:
-                print(f"Error sending message to a client: {e}")
-                cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket)
+        if sock == sender_sock:
+            continue
+        proto_name = protocol_by_socket.get(sock)
+        if proto_name == "JSON":
+            target_proto = "json"
+        elif proto_name == "PROT":
+            target_proto = "protobuf"
+        else:
+            # Skip sockets that have not registered a protocol yet.
+            continue
+        try:
+            header, encoded = encode_payload(payload, target_proto)
+            sock.sendall(header + encoded)
+        except Exception as e:
+            print(f"Error sending message to a client: {e}")
+            cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table)
 
 def main ():
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -84,7 +170,14 @@ def main ():
     clients = []
     routing_table = {}  # Track node_id -> socket mappings for registered nodes.
     node_by_socket = {}  # Track reverse socket -> node_id mappings for quick cleanup.
-    threading.Thread(target=monitor_heartbeats, args=(clients, last_seen, routing_table, node_by_socket), daemon=True).start()
+    protocol_by_socket = {}  # Track which protocol (JSON/PROT) each socket negotiated.
+    ack_table = {}  # Track outstanding PROT chat deliveries: msg_id -> {"expected", "received", "created"} metadata.
+    msg_id_counter = count(1)  # Ensure every broadcast chat message carries a unique identifier.
+    threading.Thread(
+        target=monitor_heartbeats,
+        args=(clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table),
+        daemon=True,
+    ).start()
     while True:
         readable, _, _ = select.select([server_sock] + clients, [], [])
         for sock in readable:
@@ -98,31 +191,59 @@ def main ():
                     header = sock.recv(4)
                     if not header:
                         print("Client disconnected")
-                        cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket)
+                        cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table)
                         continue
                     #    update last seen time
                     last_seen[sock] = time.time() 
                     proto = header.decode()
                     data = sock.recv(1024)
+                    payload_to_broadcast = None
                     if proto == "JSON":
                         try:
                             msg = json.loads(data.decode())
-                            if msg.get("type") == "register":
+                            msg_type = msg.get("type")
+                            if msg_type == "register":
                                 # Update server-side routing table when a JSON client registers.
                                 node_id = msg.get("node_id")
                                 if node_id:
                                     routing_table[node_id] = sock
                                     node_by_socket[sock] = node_id
+                                    protocol_by_socket[sock] = "JSON"
                                     print(f"Registered JSON client {node_id} on port {msg.get('port')}")
                                 else:
                                     print("Register message missing node_id; ignoring.")
                                 continue
-                            if msg.get("type") == "heartbeat":
+                            if msg_type == "heartbeat":
                                 # Keep JSON heartbeat traffic from flooding the broadcast path.
                                 print(f"Heartbeat received from {msg.get('node_id', 'unknown JSON node')}")
                                 continue
-                            print(f"Received JSON message: {msg}")
-                            print(f"[Server] JSON from {msg.get('sender')}: {msg.get('text')}")
+                            if msg_type == "chat":
+                                sender = msg.get("sender")
+                                text = msg.get("text", "")
+                                timestamp = int(msg.get("timestamp") or time.time())
+                                clock = int(msg.get("clock") or timestamp)
+                                msg_id = str(next(msg_id_counter))
+                                payload = make_payload(sender, text, timestamp, clock, msg_id)
+                                msg.update(payload)
+                                print(f"Received JSON message: {msg}")
+                                print(f"[Server] JSON from {sender}: {text}")
+                                expected_ack_nodes = {
+                                    node_id
+                                    for conn, node_id in node_by_socket.items()
+                                    if conn != sock and protocol_by_socket.get(conn) == "PROT"
+                                }
+                                if expected_ack_nodes:
+                                    ack_table[msg_id] = {
+                                        "expected": expected_ack_nodes,
+                                        "received": set(),
+                                        "created": time.time(),
+                                    }
+                                else:
+                                    print(f"{msg_id} delivered to all (no PROT peers online)")
+                                payload_to_broadcast = payload
+                            else:
+                                print(f"Unhandled JSON message type {msg_type}: {msg}")
+                                continue
                         except Exception as e:
                             print(f"Error decoding JSON: {e}")
                             continue
@@ -137,23 +258,69 @@ def main ():
                                 # Capture protobuf registrations so follow-up traffic can be routed by node_id.
                                 routing_table[pb.sender] = sock
                                 node_by_socket[sock] = pb.sender
+                                protocol_by_socket[sock] = "PROT"
                                 print(f"Registered PROT client {pb.sender} on port {pb.text}")
+                                continue
+                            if pb.type == "ack":
+                                # Record the PROT node that confirmed receipt and finish when all peers responded.
+                                ack_entry = ack_table.get(pb.msg_id)
+                                if not ack_entry:
+                                    print(f"Unexpected ACK {pb.msg_id} from {pb.sender}")
+                                    continue
+                                print(f"Acknowledgement received from {pb.sender} for {pb.msg_id}")
+                                ack_entry["received"].add(pb.sender)
+                                remaining = ack_entry["expected"] - ack_entry["received"]
+                                if not remaining:
+                                    print(f"{pb.msg_id} delivered to all")
+                                    ack_table.pop(pb.msg_id, None)
+                                else:
+                                    waiting_on = ", ".join(sorted(remaining))
+                                    print(f"{pb.msg_id} awaiting ACKs from {waiting_on}")
                                 continue
                             if pb.type != "chat":
                                 # Drop unknown protobuf control messages instead of rebroadcasting them blindly.
                                 print(f"Unhandled PROT message type {pb.type} from {pb.sender}")
                                 continue
-                            msg = {"sender": pb.sender, "text": pb.text, "timestamp": pb.timestamp}
-                            print(f"[Server] PROT from {msg['sender']}: {msg['text']}")
+                            timestamp = int(pb.timestamp or time.time())
+                            clock = int(pb.clock or timestamp)
+                            msg_id = str(next(msg_id_counter))
+                            payload = make_payload(pb.sender, pb.text, timestamp, clock, msg_id, msg_type=pb.type)
+                            print(f"[Server] PROT from {payload['sender']}: {payload['text']}")
+                            # Only registered PROT peers (excluding the sender) owe us ACKs for this message.
+                            expected_ack_nodes = {
+                                node_id
+                                for conn, node_id in node_by_socket.items()
+                                if conn != sock and protocol_by_socket.get(conn) == "PROT"
+                            }
+                            if expected_ack_nodes:
+                                ack_table[msg_id] = {
+                                    "expected": expected_ack_nodes,
+                                    "received": set(),
+                                    "created": time.time(),
+                                }
+                            else:
+                                print(f"{msg_id} delivered to all (no PROT peers online)")
+                            payload_to_broadcast = payload
                         except Exception as e:
                             print(f"Error parsing protobuf: {e}")
                             continue
                     else:
                         print("Unknown protocol")
                         continue
-                    broadcast(sock, header + data, clients, last_seen, routing_table, node_by_socket)
+                    if not payload_to_broadcast:
+                        continue
+                    broadcast_payload(
+                        sock,
+                        payload_to_broadcast,
+                        clients,
+                        last_seen,
+                        routing_table,
+                        node_by_socket,
+                        protocol_by_socket,
+                        ack_table,
+                    )
                 except Exception as e:
                     print(f"Error receiving data: {e}")
-                    cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket)            
+                    cleanup_connection(sock, clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table)            
 if __name__ == "__main__":
     main()                                      

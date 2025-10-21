@@ -19,6 +19,7 @@ CONFIG_PATH = os.path.join(PARENT_DIR, "config.json")
 # Retain previous default host to fall back when config is missing or broken.
 DEFAULT_SERVER_HOST = "127.0.0.1"
 
+
 # Load the shared configuration so we can resolve server endpoint and local node_id.
 def load_config():
     try:
@@ -31,8 +32,52 @@ def load_config():
         print(f"config.json is invalid JSON: {exc}")
         sys.exit(1)
 
-def heartbeat_sender(sock, sender_name, interval=5):
-    """定期发送心跳消息的线程函数"""
+
+class LogicalClock:
+    """Simple Lamport-style logical clock shared across outbound payloads."""
+
+    def __init__(self):
+        self.value = int(time.time() * 1000)
+
+    def tick(self):
+        current = int(time.time() * 1000)
+        self.value = max(self.value + 1, current)
+        return self.value
+
+
+def make_payload(node_id, text, clock):
+    """Build a unified chat payload so JSON and PROT stay in sync."""
+    logical_time = clock.tick()
+    return {
+        "type": "chat",
+        "sender": node_id,
+        "text": text,
+        "timestamp": int(time.time()),
+        "msg_id": f"{node_id}-{logical_time}",
+        "clock": logical_time,
+    }
+
+
+def encode_and_send(sock, proto, payload):
+    """Serialize the payload using the negotiated protocol before sending."""
+    if proto == "json":
+        encoded = json.dumps(payload).encode("utf-8")
+        header = b"JSON"
+    else:
+        msg = message_pb2.Message()
+        msg.type = payload.get("type", "")
+        msg.sender = payload.get("sender", "")
+        msg.text = payload.get("text", "")
+        msg.timestamp = int(payload.get("timestamp", time.time()))
+        msg.msg_id = payload.get("msg_id", "")
+        msg.clock = int(payload.get("clock", 0))
+        encoded = msg.SerializeToString()
+        header = b"PROT"
+    sock.sendall(header + encoded)
+
+
+def heartbeat_sender(sock, sender_name, clock, interval=5):
+    """Periodically push heartbeat frames so the server can prune stale sockets."""
     while True:
         time.sleep(interval)
         try:
@@ -40,14 +85,30 @@ def heartbeat_sender(sock, sender_name, interval=5):
             pb.sender = sender_name
             pb.type = "heartbeat"
             pb.timestamp = int(time.time())
+            pb.clock = clock.tick()
             encoded = pb.SerializeToString()
             header = b"PROT"
             sock.sendall(header + encoded)
-        except Exception as e:
-            print(f"Error sending heartbeat: {e}")
+        except Exception as err:
+            print(f"Error sending heartbeat: {err}")
             break
-def recv_message(sock):
-    """接收消息的辅助函数"""
+
+
+def send_ack(sock, sender_name, msg_id, clock):
+    """Fire a protobuf ACK carrying the referenced msg_id back to the server."""
+    pb = message_pb2.Message()
+    pb.sender = sender_name
+    pb.type = "ack"
+    pb.msg_id = msg_id
+    pb.timestamp = int(time.time())
+    pb.clock = clock.tick()
+    encoded = pb.SerializeToString()
+    header = b"PROT"
+    sock.sendall(header + encoded)
+
+
+def recv_message(sock, node_id, clock):
+    """Continuously read server traffic and ack PROT chats on arrival."""
     while True:
         try:
             header = sock.recv(4)
@@ -70,15 +131,27 @@ def recv_message(sock):
             elif proto == "PROT":
                 pb = message_pb2.Message()
                 pb.ParseFromString(data)
-                if pb.type in {"register", "heartbeat"}:
+                if pb.type in {"register", "heartbeat", "ack"}:
                     # Skip housekeeping payloads because they do not belong in the chat transcript.
                     continue
-                msg = {"sender": pb.sender, "text": pb.text, "timestamp": pb.timestamp}
+                msg = {
+                    "sender": pb.sender,
+                    "text": pb.text,
+                    "timestamp": pb.timestamp,
+                    "type": pb.type,
+                    "msg_id": pb.msg_id,
+                    "clock": pb.clock,
+                }
                 print(f"Received PROT message: {msg}")
+                if pb.type == "chat":
+                    try:
+                        send_ack(sock, node_id, pb.msg_id, clock)  # ACK immediately so the server can tally delivery.
+                    except Exception as ack_err:
+                        print(f"Error sending ACK for {pb.msg_id}: {ack_err}")
             else:
                 print(f"Invalid protocol: {proto}")
-        except Exception as e:
-            print(f"Error receiving message: {e}")
+        except Exception as err:
+            print(f"Error receiving message: {err}")
             break
 
 
@@ -114,6 +187,7 @@ def main():
         return
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    clock = LogicalClock()
     try:
         sock.connect((server_host, server_port))
     except OSError as exc:
@@ -129,6 +203,8 @@ def main():
             "node_id": node_id,
             "port": port,
             "timestamp": int(time.time()),
+            "clock": clock.tick(),
+            "msg_id": "",
         }
         encoded_register = json.dumps(register_msg).encode()
         sock.sendall(b"JSON" + encoded_register)
@@ -138,38 +214,25 @@ def main():
         pb_register.type = "register"
         pb_register.text = str(port)
         pb_register.timestamp = int(time.time())
+        pb_register.clock = clock.tick()
         encoded_register = pb_register.SerializeToString()
         sock.sendall(b"PROT" + encoded_register)
 
-    threading.Thread(target=recv_message, args=(sock,), daemon=True).start()
-    threading.Thread(target=heartbeat_sender, args=(sock, node_id), daemon=True).start()
+    threading.Thread(target=recv_message, args=(sock, node_id, clock), daemon=True).start()
+    threading.Thread(target=heartbeat_sender, args=(sock, node_id, clock), daemon=True).start()
 
     try:
         while True:
-
             text = input("> ")
             if text == "bye":
                 print("Closing connection.")
                 break
             elif proto == "json":
-                msg = {
-                    "type": "chat",  # Flag interactive payloads so the server can distinguish them from control signals.
-                    "sender": node_id,
-                    "text": text,
-                    "timestamp": int(time.time()),
-                }
-                encoded = json.dumps(msg).encode()
-                header = b"JSON"
-                sock.sendall(header + encoded)
+                payload = make_payload(node_id, text, clock)
+                encode_and_send(sock, "json", payload)
             elif proto == "protobuf":
-                pb = message_pb2.Message()
-                pb.sender = node_id
-                pb.text = text
-                pb.timestamp = int(time.time())
-                pb.type = "chat"  # Ensure downstream consumers treat interactive messages as chat.
-                encoded = pb.SerializeToString()
-                header = b"PROT"
-                sock.sendall(header + encoded)
+                payload = make_payload(node_id, text, clock)
+                encode_and_send(sock, "protobuf", payload)
     except KeyboardInterrupt:
         print("\nClosing connection.")
     finally:
