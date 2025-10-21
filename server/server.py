@@ -128,7 +128,7 @@ def monitor_heartbeats(
                 ack_table.pop(msg_id, None)
         time.sleep(5)
 
-# Broadcast chat payloads, pruning routing metadata if a send operation fails.
+# Broadcast chat payloads and prune routing metadata when a send operation fails.
 def broadcast_payload(
     sender_sock,
     payload,

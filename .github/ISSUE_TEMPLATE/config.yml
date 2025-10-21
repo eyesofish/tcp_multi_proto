@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/your-username/tcp_multi_proto/security/policy
+    about: Please report security vulnerabilities through GitHub's private reporting tool.
