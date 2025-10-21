@@ -6,7 +6,6 @@ import struct
 import sys
 import time
 import threading
-from itertools import count  # Generate monotonically increasing protobuf msg_ids on the server.
 # Ensure the sibling `proto` directory is importable when running this script directly.
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PARENT_DIR = os.path.abspath(os.path.join(CURRENT_DIR, os.pardir))
@@ -172,7 +171,6 @@ def main ():
     node_by_socket = {}  # Track reverse socket -> node_id mappings for quick cleanup.
     protocol_by_socket = {}  # Track which protocol (JSON/PROT) each socket negotiated.
     ack_table = {}  # Track outstanding PROT chat deliveries: msg_id -> {"expected", "received", "created"} metadata.
-    msg_id_counter = count(1)  # Ensure every broadcast chat message carries a unique identifier.
     threading.Thread(
         target=monitor_heartbeats,
         args=(clients, last_seen, routing_table, node_by_socket, protocol_by_socket, ack_table),
@@ -222,7 +220,7 @@ def main ():
                                 text = msg.get("text", "")
                                 timestamp = int(msg.get("timestamp") or time.time())
                                 clock = int(msg.get("clock") or timestamp)
-                                msg_id = str(next(msg_id_counter))
+                                msg_id = f"{sender}-{int(time.time() * 1000)}"
                                 payload = make_payload(sender, text, timestamp, clock, msg_id)
                                 msg.update(payload)
                                 print(f"Received JSON message: {msg}")
@@ -283,7 +281,7 @@ def main ():
                                 continue
                             timestamp = int(pb.timestamp or time.time())
                             clock = int(pb.clock or timestamp)
-                            msg_id = str(next(msg_id_counter))
+                            msg_id = f"{pb.sender}-{int(time.time() * 1000)}"
                             payload = make_payload(pb.sender, pb.text, timestamp, clock, msg_id, msg_type=pb.type)
                             print(f"[Server] PROT from {payload['sender']}: {payload['text']}")
                             # Only registered PROT peers (excluding the sender) owe us ACKs for this message.
